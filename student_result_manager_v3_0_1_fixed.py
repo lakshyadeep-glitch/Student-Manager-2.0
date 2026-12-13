@@ -11,20 +11,20 @@ Run: python student_result_manager.py
 from __future__ import annotations
 
 import csv
+from contextlib import contextmanager
 import logging
 import math
 import os
 import re
 import sqlite3
 import sys
-import textwrap
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Iterable
 
 APP_NAME = "STUDENT RESULT MANAGER"
-APP_VERSION = "3.0.0"
+APP_VERSION = "3.0.1"
 ROOT_DIR = Path(__file__).resolve().parent
 DATA_DIR = ROOT_DIR / "data"
 DB_PATH = DATA_DIR / "students.db"
@@ -34,8 +34,8 @@ DEFAULT_SUBJECTS = ("Physics", "Chemistry", "Mathematics")
 PASS_MARK = 33.0
 MAX_MARK = 100.0
 
-DATA_DIR.mkdir(exist_ok=True)
-BACKUP_DIR.mkdir(exist_ok=True)
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+BACKUP_DIR.mkdir(parents=True, exist_ok=True)
 
 logging.basicConfig(
     filename=LOG_PATH,
@@ -113,10 +113,21 @@ class Database:
         connection = sqlite3.connect(self.path, timeout=10)
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA foreign_keys = ON")
+        connection.execute("PRAGMA busy_timeout = 10000")
         return connection
 
+    @contextmanager
+    def session(self):
+        """Yield a transaction-scoped connection and always close it."""
+        connection = self.connect()
+        try:
+            with connection:
+                yield connection
+        finally:
+            connection.close()
+
     def initialize(self) -> None:
-        with self.connect() as con:
+        with self.session() as con:
             con.execute("""
                 CREATE TABLE IF NOT EXISTS students (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -149,7 +160,7 @@ class Database:
             """)
 
     def audit(self, action: str, roll: str | None, details: str) -> None:
-        with self.connect() as con:
+        with self.session() as con:
             con.execute(
                 "INSERT INTO audit_log(action, student_roll, details, timestamp) "
                 "VALUES (?, ?, ?, ?)",
@@ -162,13 +173,15 @@ def now() -> str:
 
 
 def clean_text(value: object, field: str, max_length: int = 100) -> str:
+    if value is None:
+        raise ValidationError(f"{field} cannot be empty.")
     text = str(value).strip()
     if not text:
         raise ValidationError(f"{field} cannot be empty.")
     if len(text) > max_length:
         raise ValidationError(f"{field} must be at most {max_length} characters.")
-    if "\n" in text or "\r" in text:
-        raise ValidationError(f"{field} cannot contain a newline.")
+    if any(ord(char) < 32 and char not in "\t" for char in text):
+        raise ValidationError(f"{field} contains unsupported control characters.")
     return text
 
 
@@ -223,7 +236,7 @@ class StudentService:
         )
         timestamp = now()
         try:
-            with self.db.connect() as con:
+            with self.db.session() as con:
                 cursor = con.execute("""
                     INSERT INTO students
                     (name, roll_number, class_name, physics, chemistry,
@@ -262,7 +275,7 @@ class StudentService:
                 values[key] = validate_mark(value, subject)
 
         timestamp = now()
-        with self.db.connect() as con:
+        with self.db.session() as con:
             con.execute("""
                 UPDATE students
                 SET name=?, class_name=?, physics=?, chemistry=?, mathematics=?,
@@ -278,19 +291,19 @@ class StudentService:
 
     def delete(self, roll_number: str) -> None:
         student = self.get_by_roll(roll_number)
-        with self.db.connect() as con:
+        with self.db.session() as con:
             con.execute("DELETE FROM students WHERE id=?", (student.id,))
         self.db.audit("DELETE", student.roll_number, f"Deleted student {student.name}")
 
     def get_by_id(self, student_id: int) -> Student:
-        with self.db.connect() as con:
+        with self.db.session() as con:
             row = con.execute("SELECT * FROM students WHERE id=?", (student_id,)).fetchone()
         if row is None:
             raise StudentNotFoundError(f"No student with ID {student_id}.")
         return student_from_row(row)
 
     def get_by_roll(self, roll_number: str) -> Student:
-        with self.db.connect() as con:
+        with self.db.session() as con:
             row = con.execute(
                 "SELECT * FROM students WHERE roll_number=? COLLATE NOCASE",
                 (roll_number.strip(),),
@@ -319,7 +332,7 @@ class StudentService:
             sql += " AND class_name LIKE ?"
             params.append(f"%{class_name.strip()}%")
         sql += f" ORDER BY {order}, roll_number COLLATE NOCASE"
-        with self.db.connect() as con:
+        with self.db.session() as con:
             rows = con.execute(sql, params).fetchall()
         return [student_from_row(row) for row in rows]
 
@@ -391,15 +404,19 @@ class StudentService:
         return imported, errors
 
     def backup(self) -> Path:
-        """Create a consistent SQLite backup, even while the app is in use."""
-        BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+        """Create a consistent SQLite backup beside this database."""
+        backup_dir = self.db.path.parent / "backups"
+        backup_dir.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-        target = BACKUP_DIR / f"students_{stamp}.db"
+        target = backup_dir / f"students_{stamp}.db"
         source = self.db.connect()
         destination = None
         try:
             destination = sqlite3.connect(target)
             source.backup(destination)
+            integrity = destination.execute("PRAGMA quick_check").fetchone()
+            if not integrity or integrity[0] != "ok":
+                raise sqlite3.DatabaseError("Backup integrity check failed.")
         except Exception:
             target.unlink(missing_ok=True)
             raise
@@ -411,7 +428,7 @@ class StudentService:
         return target
 
     def audit_history(self, limit: int = 20) -> list[sqlite3.Row]:
-        with self.db.connect() as con:
+        with self.db.session() as con:
             return con.execute(
                 "SELECT * FROM audit_log ORDER BY id DESC LIMIT ?", (limit,)
             ).fetchall()
@@ -598,6 +615,7 @@ def export_ui(service: StudentService) -> None:
     default = ROOT_DIR / "students_export.csv"
     target_text = prompt("Export path", str(default))
     target = Path(target_text).expanduser()
+    target.parent.mkdir(parents=True, exist_ok=True)
     count = service.export_csv(target)
     print(f"Exported {count} records to {target.resolve()}")
 
@@ -754,7 +772,7 @@ def report_card_ui(service: StudentService) -> None:
     reports_dir = DATA_DIR / "reports"
     reports_dir.mkdir(parents=True, exist_ok=True)
     safe_roll = re.sub(r"[^A-Za-z0-9_-]+", "_", student.roll_number).strip("_") or "student"
-    target = reports_dir / f"report_{safe_roll}_{datetime.now():%Y%m%d_%H%M%S}.txt"
+    target = reports_dir / f"report_{safe_roll}_{datetime.now():%Y%m%d_%H%M%S_%f}.txt"
     content = [
         "=" * 62, "                    STUDENT REPORT CARD", "=" * 62,
         f"Name          : {student.name}", f"Roll number   : {student.roll_number}",
